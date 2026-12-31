@@ -389,6 +389,76 @@ class TestCacheManager:
 
 
 class TestCacheCorruptionRecovery:
+    def test_get_file_missing_table_raises_corruption_error(self, tmp_path: Path) -> None:
+        store = SqliteCacheStore(tmp_path / "metadata.sqlite3")
+        store.initialize()
+
+        conn = sqlite3.connect(str(store.db_path))
+        conn.execute("DROP TABLE file_cache;")
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(CacheCorruptionError):
+            store.get_file("src/a.py", "h1")
+
+    def test_get_graph_missing_table_raises_corruption_error(self, tmp_path: Path) -> None:
+        store = SqliteCacheStore(tmp_path / "metadata.sqlite3")
+        store.initialize()
+
+        conn = sqlite3.connect(str(store.db_path))
+        conn.execute("DROP TABLE graph_cache;")
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(CacheCorruptionError):
+            store.get_graph("snapshot")
+
+    def test_get_file_corrupt_json_raises_corruption_error(self, tmp_path: Path) -> None:
+        store = SqliteCacheStore(tmp_path / "metadata.sqlite3")
+        store.initialize()
+
+        conn = sqlite3.connect(str(store.db_path))
+        conn.execute(
+            "INSERT INTO file_cache"
+            " (file_path, content_hash, mtime, size_bytes, data_json, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?);",
+            ("src/broken.py", "hash999", 100.0, 50, "{not valid json", 100.0),
+        )
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(CacheCorruptionError):
+            store.get_file("src/broken.py", "hash999")
+
+    def test_manager_recovers_when_file_table_is_dropped(self, tmp_path: Path) -> None:
+        mgr = CacheManager(cache_dir=tmp_path, enabled=True)
+        mgr.put_cached_file(Path("src/a.py"), "h1", 1.0, 10, [], [])
+        assert mgr.get_cached_file(Path("src/a.py"), "h1") is not None
+
+        conn = sqlite3.connect(str(tmp_path / "metadata.sqlite3"))
+        conn.execute("DROP TABLE file_cache;")
+        conn.commit()
+        conn.close()
+
+        # The corrupt read falls back to a miss and rebuilds a clean cache.
+        assert mgr.get_cached_file(Path("src/a.py"), "h1") is None
+        mgr.put_cached_file(Path("src/a.py"), "h1", 1.0, 10, [], [])
+        assert mgr.get_cached_file(Path("src/a.py"), "h1") is not None
+
+    def test_manager_recovers_when_graph_table_is_dropped(self, tmp_path: Path) -> None:
+        mgr = CacheManager(cache_dir=tmp_path, enabled=True)
+        mgr.put_cached_graph("snapshot", '{"nodes":[]}', 0, 0)
+        assert mgr.get_cached_graph("snapshot") == '{"nodes":[]}'
+
+        conn = sqlite3.connect(str(tmp_path / "metadata.sqlite3"))
+        conn.execute("DROP TABLE graph_cache;")
+        conn.commit()
+        conn.close()
+
+        assert mgr.get_cached_graph("snapshot") is None
+        mgr.put_cached_graph("snapshot", '{"nodes":["fresh"]}', 1, 0)
+        assert mgr.get_cached_graph("snapshot") == '{"nodes":["fresh"]}'
+
     def test_recovery_during_active_session_defers_until_session_exit(self, tmp_path: Path) -> None:
         mgr = CacheManager(cache_dir=tmp_path, enabled=True)
         assert mgr.verify() is True
